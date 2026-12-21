@@ -1,162 +1,183 @@
 
-import os
-from dotenv import load_dotenv
+from argparse import ArgumentParser
+import json
+from pathlib import Path
+from urllib.request import Request, urlopen
 
-from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain_core.tools import tool
-from langchain_core.messages import SystemMessage
-
-from langgraph.graph import StateGraph, MessagesState, START
-from langgraph.prebuilt import ToolNode, tools_condition
-from langgraph.checkpoint.memory import InMemorySaver
-
-
-# --------------------------------
-# 1. Load environment variables
-# --------------------------------
-
-load_dotenv()
-
-required_vars = [
-    "GOOGLE_API_KEY",
-    "LANGSMITH_API_KEY",
-]
-
-missing = [key for key in required_vars if not os.getenv(key)]
-
-if missing:
-    raise ValueError(f"Missing environment variables: {missing}")
+import pymupdf
+from langchain_chroma import Chroma
+from langchain_core.embeddings import Embeddings
+from langchain_core.documents import Document
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 
-# --------------------------------
-# 2. Define tools
-# --------------------------------
-
-@tool
-def add(a: int, b: int) -> int:
-    """Add two integers."""
-    return a + b
+DEFAULT_DOCUMENT = Path(__file__).resolve().parent / "VipulV-2 page.pdf"
+DB_DIRECTORY = Path(__file__).resolve().parent / "chroma_db"
+COLLECTION_NAME = "resume_ollama_embeddinggemma"
+OLLAMA_EMBEDDING_MODEL = "embeddinggemma"
+OLLAMA_EMBEDDING_URL = "http://localhost:11434/api/embed"
+OLLAMA_TAGS_URL = "http://localhost:11434/api/tags"
 
 
-@tool
-def multiply(a: int, b: int) -> int:
-    """Multiply two integers."""
-    return a * b
+def verify_embedding_model() -> None:
+    request = Request(OLLAMA_TAGS_URL, method="GET")
+    with urlopen(request, timeout=10) as response:
+        payload = json.load(response)
 
+    models = payload.get("models")
+    if not isinstance(models, list):
+        raise ValueError("Ollama returned an invalid model list.")
 
-tools = [add, multiply]
-
-
-# --------------------------------
-# 3. Initialize Gemini
-# --------------------------------
-
-llm = ChatGoogleGenerativeAI(
-    model="gemini-3.5-flash",
-    temperature=0
-)
-
-llm_with_tools = llm.bind_tools(tools)
-
-
-# --------------------------------
-# 4. Define assistant node
-# --------------------------------
-
-def assistant(state: MessagesState):
-
-    system_message = SystemMessage(
-        content="""
-        You are a helpful AI assistant.
-
-        Answer questions clearly and concisely.
-
-        For mathematical addition and multiplication,
-        use the appropriate calculator tool.
-
-        Explain the result to the user.
-        """
+    model_is_installed = any(
+        isinstance(model, dict)
+        and isinstance(model.get("name"), str)
+        and (
+            model["name"] == OLLAMA_EMBEDDING_MODEL
+            or model["name"].startswith(f"{OLLAMA_EMBEDDING_MODEL}:")
+        )
+        for model in models
     )
-
-    response = llm_with_tools.invoke(
-        [system_message] + state["messages"]
-    )
-
-    return {"messages": [response]}
-
-
-# --------------------------------
-# 5. Build LangGraph
-# --------------------------------
-
-builder = StateGraph(MessagesState)
-
-builder.add_node("assistant", assistant)
-builder.add_node("tools", ToolNode(tools))
-
-builder.add_edge(START, "assistant")
-
-builder.add_conditional_edges(
-    "assistant",
-    tools_condition
-)
-
-builder.add_edge("tools", "assistant")
+    if not model_is_installed:
+        raise RuntimeError(
+            f"Ollama embedding model '{OLLAMA_EMBEDDING_MODEL}' is not installed. "
+            f"Install it with: ollama pull {OLLAMA_EMBEDDING_MODEL}"
+        )
 
 
-# --------------------------------
-# 6. Add conversation memory
-# --------------------------------
+class OllamaLocalEmbeddings(Embeddings):
+    """Create embeddings through the local Ollama HTTP API."""
 
-checkpointer = InMemorySaver()
+    def _embed(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
 
-graph = builder.compile(
-    checkpointer=checkpointer
-)
+        request = Request(
+            OLLAMA_EMBEDDING_URL,
+            data=json.dumps({
+                "model": OLLAMA_EMBEDDING_MODEL,
+                "input": texts,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+
+        with urlopen(request, timeout=120) as response:
+            payload = json.load(response)
+
+        vectors = payload.get("embeddings")
+        if (
+            not isinstance(vectors, list)
+            or len(vectors) != len(texts)
+            or any(
+                not isinstance(vector, list)
+                or any(not isinstance(value, (int, float)) for value in vector)
+                for vector in vectors
+            )
+        ):
+            raise ValueError("Ollama returned an invalid embedding response.")
+
+        return [
+            [float(value) for value in vector]
+            for vector in vectors
+        ]
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return self._embed(texts)
+
+    def embed_query(self, text: str) -> list[float]:
+        vectors = self._embed([text])
+        return vectors[0]
 
 
-# --------------------------------
-# 7. Chat loop
-# --------------------------------
+def load_documents(file_path: str | Path):
+    """Load a PDF, TXT, or Markdown file and return LangChain documents."""
+    path = Path(file_path).expanduser()
 
-THREAD_ID = "demo-thread-1"
+    if not path.exists():
+        raise FileNotFoundError(f"Document not found: {path}")
 
-config = {
-    "configurable": {
-        "thread_id": THREAD_ID
-    },
-    "tags": ["local-demo"],
-    "metadata": {
-        "environment": "development"
-    }
-}
+    if not path.is_file():
+        raise ValueError(f"Document path is not a file: {path}")
 
+    extension = path.suffix.lower()
 
-print("\nLangGraph + Gemini + LangSmith Agent")
-print("Type 'exit' to stop.\n")
-
-while True:
-
-    user_input = input("You: ").strip()
-
-    if user_input.lower() in ["exit", "quit"]:
-        print("Goodbye!")
-        break
-
-    if not user_input:
-        continue
-
-    result = graph.invoke(
-        {
-            "messages": [
-                {
-                    "role": "user",
-                    "content": user_input
-                }
+    source = str(path.resolve())
+    if extension == ".pdf":
+        with pymupdf.open(path) as pdf:
+            documents = [
+                Document(
+                    page_content=page.get_text(),
+                    metadata={"source": source, "page": page_number},
+                )
+                for page_number, page in enumerate(pdf)
             ]
-        },
-        config=config
+    elif extension in {".txt", ".md"}:
+        documents = [
+            Document(
+                page_content=path.read_text(encoding="utf-8"),
+                metadata={"source": source},
+            )
+        ]
+    else:
+        raise ValueError(
+            f"Unsupported file type '{extension}'. Use PDF, TXT, or MD."
+        )
+
+    documents = [
+        document
+        for document in documents
+        if document.page_content.strip()
+    ]
+
+    if not documents:
+        raise ValueError("No readable text was found in the document.")
+
+    return documents
+
+
+def index_documents(file_path: str | Path):
+    """Split a document, embed its chunks, and store them in Chroma."""
+    verify_embedding_model()
+    documents = load_documents(file_path)
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=1000,
+        chunk_overlap=200,
+    )
+    chunks = splitter.split_documents(documents)
+
+    if not chunks:
+        raise ValueError("The document did not produce any text chunks.")
+
+    embeddings = OllamaLocalEmbeddings()
+    vector_store = Chroma(
+        collection_name=COLLECTION_NAME,
+        embedding_function=embeddings,
+        persist_directory=str(DB_DIRECTORY),
     )
 
-    print("\nAssistant:", result["messages"][-1].content)
-    print()
+    source = str(Path(file_path).expanduser().resolve())
+    vector_store.delete(where={"source": source})
+    vector_store.add_documents(chunks)
+
+    return len(chunks)
+
+
+def main():
+    parser = ArgumentParser(
+        description="Embed a PDF, TXT, or Markdown document in Chroma"
+    )
+    parser.add_argument(
+        "file",
+        nargs="?",
+        default=str(DEFAULT_DOCUMENT),
+        help="Path to the document",
+    )
+    args = parser.parse_args()
+
+    chunk_count = index_documents(args.file)
+    print(f"Embedded {chunk_count} chunks from {args.file}")
+    print(f"Vector database saved to {DB_DIRECTORY}")
+
+
+if __name__ == "__main__":
+    main()
