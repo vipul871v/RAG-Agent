@@ -16,7 +16,7 @@ from scripts.config.config import Config
 class DocumentLoader:
 
     def __init__(self):
-        self.path = Path(Config().PATH)
+        self.path = Path(Config().DOCUMENTS_PATH)
 
     def document_loader(self) -> list[Document]:
 
